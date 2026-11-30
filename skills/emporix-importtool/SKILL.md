@@ -223,7 +223,10 @@ split, run that stream on its own (`stream_ids`).
 **Errors** — `get-import-run-errors` returns `naturalKey`, `streamId`,
 `stage`, `errorCode`, `message`, a page at a time (`page` from 0, `limit` up
 to 50). Read pages until `hasMore` is false before reporting what failed —
-the first page is not the whole list. Act on `errorCode`:
+the first page is not the whole list. Error rows are kept for 30 days, and
+after that only for a job's latest run: for an older run the list comes back
+empty while its counters still show `failed`. Report that the detail has
+expired, not that nothing failed. Act on `errorCode`:
 
 | errorCode | Meaning | Next step |
 |---|---|---|
@@ -241,7 +244,8 @@ lists the rows behind them: which keys repeated, which parents were missing
 (with `waitingLines`), which rows' delta value went backwards. Narrow with
 `stream_id` and `kind` (`REPEATED_KEY`, `UNRESOLVED_PARENT`,
 `DELTA_REGRESSION`); `limit` defaults to 100 (max 500). The service keeps a
-sample per stream and kind — `sampleTruncated` says when there were more.
+sample per stream and kind — `sampleTruncated` says when there were more —
+for 30 days, whichever run it belongs to.
 
 **Retry** — `retry-failed-records` queues a run that re-reads only the
 failed records' keys from the **same input** (for a file stream: the exact
@@ -253,7 +257,8 @@ again on retry — and a `NO_KEY` row has no key to retry by. Load corrected
 rows as new input instead: for a file stream, queue the corrected file (new
 bytes, so it is accepted) and trigger a run — unchanged rows are skipped by
 hash, so only the fixed ones are written. Retry is refused when the job is
-busy, the run has nothing retryable, the stream's source cannot fetch
+busy, the run has nothing retryable (an older run whose error rows have
+expired included), the stream's source cannot fetch
 records by key (an HTTP source), or a file it read has been removed or
 replaced; use a new trigger then.
 
