@@ -73,7 +73,10 @@ unconfigured when it is not. Never "fix" a stream with
 setting, so guessing it wipes the ones you could not see. If a file seems to
 need different reading settings, queue it unchanged, run it, and let the
 run's errors say what is wrong; report a settings change to the job owner,
-who makes it in the Management Dashboard.
+who makes it in the Management Dashboard. An update of an HTTP or XML-file
+stream that has no records path is refused (`400`) until one is chosen —
+only switching the stream off goes through — so the settings change belongs
+to the owner there too.
 
 ## Finding the ids
 
@@ -216,6 +219,13 @@ split, run that stream on its own (`stream_ids`).
   parent was not found, and lines written inside their parent's record.
 - A row with an empty key column fails with `NO_KEY` — the service never
   invents a key.
+- An **HTTP** stream that reads exactly **one** record per request and fails
+  it `NO_KEY` (or writes one record holding the whole list) is reading the
+  response root: the API wraps its list (`{"Total": 2, "Articles": [...]}`)
+  and the stream's records path is missing or set to "the response itself".
+  That is the job's configuration, not the source data, and a retry fails the
+  same way: tell the owner to sample the endpoint in the Management Dashboard
+  and choose the list as the records path.
 
 **Which run?** `list-import-runs` lists a job's runs, newest first; `origin`,
 `status`, and `startedAt` tell them apart.
