@@ -201,7 +201,7 @@ starts. Checklist:
 
 The run's `counters` (from `get-import-run`) reconcile **exactly**:
 
-`recordsRead = created + updated + skipped + unresolvedParents + deleted + failed + collapsed + embedded`
+`recordsRead = created + updated + skipped + unresolvedParents + deleted + failed + collapsed + embedded + waiting`
 
 Sum all eight terms — a check that adds only created/updated/skipped/failed
 reports missing records that are not missing. Each row under `streams`
@@ -247,11 +247,15 @@ expired, not that nothing failed. Act on `errorCode`:
 | `CONFIGURATION` | Something to change in the job itself | `message` says what; fix in the Management Dashboard |
 | `EXTERNAL_SYSTEM` | The source system answered with an error (e.g. 5xx) | Retry later; not an import bug |
 | `STREAM_ERROR` | The stream failed as a whole | `message` has the detail |
+| `MISSING_REFERENCE` | The record names a record (a parent legal entity or category, a customer, a company) that the run never wrote | Add the missing record to the source and run again; `retry-failed-records` only once it exists in Emporix |
+| `LINK` | A link to another record (a location to its company, a subsidiary created as a company to its parent) could not be applied | As for `MISSING_REFERENCE` |
 
 **Diagnostics** — when a stream row shows `duplicateKeys`,
-`unresolvedParents`, or `deltaRegressions`, `get-import-run-diagnostics`
-lists the rows behind them: which keys repeated, which parents were missing
-(with `waitingLines`), which rows' delta value went backwards. Narrow with
+`unresolvedParents`, or `deltaRegressions`, or ends with `MISSING_REFERENCE`
+errors, `get-import-run-diagnostics` lists the rows behind them: which keys
+repeated, which parents were missing (with `waitingLines`), which rows' delta
+value went backwards, which records were missing (`waitingFor`, kind
+`MISSING_REFERENCE` — omit `kind` to see these rows). Narrow with
 `stream_id` and `kind` (`REPEATED_KEY`, `UNRESOLVED_PARENT`,
 `DELTA_REGRESSION`); `limit` defaults to 100 (max 500). The service keeps a
 sample per stream and kind — `sampleTruncated` says when there were more —
@@ -272,6 +276,23 @@ expired included), the stream's source cannot fetch
 records by key (an HTTP source), or a file it read has been removed or
 replaced; use a new trigger then.
 
+**Customer and B2B streams** (customers, address books, legal entities,
+locations, contact assignments) write one record per call — none of these
+APIs updates in bulk — so they run slower than a custom-entity stream of the
+same size. Their failures are `UPSERT` rows whose `message` says what to fix:
+a customer stream finds customers by email unless it matches by id, so a row
+without an email fails `No email: …` (fix the source, not a retry); an address
+target needs a customer (`VALIDATION`, `No customer to add the address to`);
+a subsidiary, location or contact assignment whose parent legal entity or
+customer is not written yet **waits** — row order and stream order do not
+matter — and is written in passes at the end of the run (`waiting` counts it
+meanwhile and is 0 once the run ends; `waitingPasses` on the stream row says
+how many passes ran). What is still missing after the last pass fails
+`MISSING_REFERENCE`; its diagnostic row's `waitingFor` names the missing
+record. A row reported `Not written:
+the import was stopped before …` was in flight when the service shut down:
+nothing is wrong with it, and a retry writes it.
+
 **What was imported** — `search-imported-data` with `stream_id` (or
 `target_type` across streams; one of the two is required), optional
 `outcome` (`UPSERTED`, `DELETED`, …) and `page`. Records carry `naturalKey`
@@ -279,7 +300,9 @@ replaced; use a new trigger then.
 `importedAt`. `search` matches the **beginning** of the natural key — with
 its key name (`sku:A-1`) or as the value alone (`A-1`) — case-sensitively:
 search `A-1`, not `-100` or `a-1`. It also matches the beginning of the
-lower-case Emporix id. It is not a full-text search.
+lower-case Emporix id. It is not a full-text search. A customer's `targetId`
+is its customer number in Emporix (the service's own when it was found by
+email), and an address's is `<customerId>/<addressId>`.
 
 ## Scheduling
 
