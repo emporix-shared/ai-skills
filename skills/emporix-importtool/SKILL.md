@@ -2,15 +2,15 @@
 name: emporix-importtool
 description: >-
   Operate data imports with the Emporix Import Tool through its MCP server —
-  queue CSV or XML files on a file-based stream, trigger FULL, DELTA, or dry
-  runs, follow a run through the shared queue, reconcile its counters, read
+  queue CSV, XML, or JSON files on a file-based stream, trigger FULL, DELTA,
+  or dry runs, follow a run through the shared queue, reconcile its counters, read
   run errors and diagnostics, retry failed records, schedule recurring runs,
   and search what was imported. Use when an AI agent or MCP client loads an
-  ERP, PIM, Celonis, CSV, or XML export into Emporix through an existing
-  import job, or diagnoses an import that ended PARTIAL, FAILED, or ABORTED,
+  ERP, PIM, Celonis, CSV, XML, JSON, or JSON Lines export into Emporix
+  through an existing import job, or diagnoses an import that ended PARTIAL, FAILED, or ABORTED,
   a run stuck in QUEUED, a 409 on trigger or upload, counters that do not
-  add up, NO_KEY or REJECTED_BY_SOURCE errors, or a file that was not picked
-  up. Not for writing products, prices, or stock directly with the commerce
+  add up, NO_KEY or REJECTED_BY_SOURCE errors (a broken JSON line or JSON
+  column included), or a file that was not picked up. Not for writing products, prices, or stock directly with the commerce
   APIs (emporix-product-data), designing custom entity types or mixins
   (emporix-extensibility), or token and scope problems in general
   (emporix-auth).
@@ -26,7 +26,7 @@ metadata:
 
 The Import Tool moves external master data into Emporix. An **import job**
 groups **streams**; each stream reads one source dataset — a Celonis record,
-an HTTP endpoint, or a file (CSV or XML) — maps it onto one Emporix target
+an HTTP endpoint, or a file (CSV, XML, or JSON) — maps it onto one Emporix target
 type and upserts it idempotently. Jobs, connections, streams, and mappings
 are *configured* in the Management Dashboard's Import Tool. This skill
 *operates* them with the Import Tool MCP server: give a file stream its
@@ -58,9 +58,9 @@ A tool's arguments are ids, never names — resolve names once, then pass ids.
   been **published** (a run executes the published mappings), set up in the
   Management Dashboard.
 - For files: a **file-based stream** (`fileMode` set, on a File connection
-  whose format is CSV or XML).
+  whose format is CSV, XML, or JSON).
 - For Verify: a `SNAPSHOT` file stream on a **CSV** File connection (Verify
-  queues a CSV; an XML connection would parse it as XML and fail) that writes
+  queues a CSV; an XML or JSON connection does not read it as CSV) that writes
   to a **dedicated test custom entity type**, and the columns that stream
   reads.
 
@@ -73,16 +73,20 @@ unconfigured when it is not. Never "fix" a stream with
 setting, so guessing it wipes the ones you could not see. If a file seems to
 need different reading settings, queue it unchanged, run it, and let the
 run's errors say what is wrong; report a settings change to the job owner,
-who makes it in the Management Dashboard. An update of an HTTP or XML-file
-stream that has no records path is refused (`400`) until one is chosen —
-only switching the stream off goes through — so the settings change belongs
-to the owner there too.
+who makes it in the Management Dashboard. An update of an HTTP, XML-file, or
+JSON-file stream that has no records path is refused (`400`) until one is
+chosen — only switching the stream off goes through — so the settings change
+belongs to the owner there too. The same holds for the mapping set's columns
+read as JSON ([below](#columns-read-as-json)): they change with the mapping
+tools, which need `importtool.import_manage`, and only take effect when
+published.
 
 ## Finding the ids
 
 `list-import-jobs` lists the jobs (`id`, `name`, `enabled`).
 `get-import-job` returns one job with its streams: `id`, `name`,
-`targetType`, `mode`, `deltaField`, and `fileMode` on a file-based stream.
+`targetType`, `mode`, `deltaField`, `fileMode` on a file-based stream, and
+`jsonColumns` once a mapping set reads a column as JSON.
 The order a run executes streams in comes from `get-stream-run-order`: a
 stream always runs after the streams it depends on (`runsAfter`), and among
 independent streams the job's stream order (`seq`) decides.
@@ -146,7 +150,7 @@ starts. Checklist:
 
 ```
 - [ ] get-import-job        → the stream's id and fileMode (SNAPSHOT or INCREMENTAL)
-- [ ] queue-stream-file     → file_name + content_text (UTF-8 CSV/XML text) or content_base64 (the file's raw bytes: .gz, .zip, any non-UTF-8 export — never re-encode it; the stream's charset decodes it)
+- [ ] queue-stream-file     → file_name + content_text (UTF-8 CSV/XML/JSON text) or content_base64 (the file's raw bytes: .gz, .zip, any non-UTF-8 export — never re-encode it; the stream's charset decodes it)
 - [ ] INCREMENTAL only: reorder-stream-files with every pending id, first-to-load first
 - [ ] trigger-import-run    → poll get-import-run to a terminal status
 - [ ] list-stream-files     → the file is in history as PROCESSED
@@ -192,6 +196,41 @@ starts. Checklist:
   would match. A file that is not well-formed XML ends `FAILED` with a
   message naming the line and column; queue a corrected file (new bytes)
   rather than requeueing the same bytes.
+- **JSON goes through the same queue** — a JSON document, a top-level list,
+  or JSON Lines (one object per line), all on a connection whose format is
+  `JSON`; the service recognises JSON Lines from the content. Name the file
+  for what it is (`orders.json`, `orders.jsonl`). The stream reads its
+  records from its records path (`data.orders`) or from the file itself
+  (`recordsAtRoot`). A file whose records sit under another path reads
+  **zero records** — or fails with a `CONFIGURATION` message naming the path
+  that would match; a JSON Lines file or top-level list on a stream with a
+  records path is refused whole (read the file itself instead); and a file
+  that wraps its list in an object, on a stream reading the file itself,
+  imports as **one** record. A stray list entry that is not an object, and a
+  **JSON Lines line that is not valid JSON, fail alone** with
+  `REJECTED_BY_SOURCE`
+  (`Line 3 of 'orders.jsonl' is not valid JSON at column 48: …`): every other
+  line imports, those after the bad one included, and the run ends
+  `PARTIAL`. Fix that line and queue the corrected file (new bytes; unchanged
+  lines are skipped by hash). A JSON document (not JSON Lines) that does
+  not parse fails the whole file (`The JSON file 'orders.json' is not
+  well-formed at line 12, column 5: …`), like broken XML.
+- **A file of another format is refused.** A run fails a file whose content
+  is plainly another format than the connection's, naming both
+  (`'orders.json' looks like a JSON file (…), but this connection reads CSV
+  files`). Queue a file in the connection's format, or report it to the job
+  owner: switching the connection's format also needs the stream's records
+  choice and mappings for that format. Once that is done,
+  `requeue-stream-file` puts the same file back.
+- **Seeing a file's shape is a configuration tool.** With a key that also
+  carries `importtool.import_manage`, `describe-connection-file` reads the
+  connection's sample: `detectedFormat` (what the content looks like) with
+  `detectedFormatReason`, `jsonLayout` (`ARRAY`, `OBJECT`, `LINES`, …), and,
+  for XML or JSON, `recordsPathOptions` — every candidate path with its
+  record count, the file itself last (`records_path` or
+  `records_at_root: true` tries one; `recordsPathError` says why a path does
+  not fit). It is read-only, but it describes the sample, not your queued
+  file, and choosing a path is the owner's change.
 - `history` in `list-stream-files` holds `PROCESSED`, `FAILED`, and
   `IN_PROGRESS` files, newest first; `pending` is returned whole. Record-level
   failures do not mark a file `FAILED`; a `FAILED` file means the file
@@ -242,7 +281,7 @@ expired, not that nothing failed. Act on `errorCode`:
 |---|---|---|
 | `VALIDATION` | Mapped record failed validation before any write | Fix source data or the mapping |
 | `NO_KEY` | Key column empty | Fix the source rows, then load them as new input — not a retry |
-| `REJECTED_BY_SOURCE` | The source refused this one row (a list longer than the stream allows, or an XML record over its column limit); the rest imported | Fix that row (`message` names column, count, and limit), then load it as new input — not a retry |
+| `REJECTED_BY_SOURCE` | The source refused this one row: a list longer than the stream allows, a record over its column limit, a JSON Lines line that is not valid JSON, or a value in a column read as JSON that is not valid JSON; the rest imported | Fix that row (`message` names the line, or the column read as JSON, and what is wrong), then load it as new input — not a retry |
 | `UPSERT` | The Emporix target rejected the write | Read `message` (often a schema type mismatch) |
 | `CONFIGURATION` | Something to change in the job itself | `message` says what; fix in the Management Dashboard |
 | `EXTERNAL_SYSTEM` | The source system answered with an error (e.g. 5xx) | Retry later; not an import bug |
@@ -303,6 +342,50 @@ search `A-1`, not `-100` or `a-1`. It also matches the beginning of the
 lower-case Emporix id. It is not a full-text search. A customer's `targetId`
 is its customer number in Emporix (the service's own when it was found by
 email), and an address's is `<customerId>/<addressId>`.
+
+## Columns read as JSON
+
+A column whose text holds JSON — a CSV cell
+`attributes = {"description":"…","variants":[{"sku":"A-1"}]}`, an XML
+element, a Celonis or HTTP string field — is one field until the stream's
+**mapping set** reads it as JSON. Then its contents are fields of their own
+(`attributes.description`, `attributes.variants[].sku`) that can be mapped,
+be the key, a discriminator, an embedded child's parent key, a fan-out path,
+or a delete marker. `get-import-job` shows the chosen columns as the
+stream's `jsonColumns`.
+
+- **A broken value fails its record alone** with `REJECTED_BY_SOURCE`:
+  `The column 'attributes' does not hold valid JSON (column 12: …), so this
+  record was not imported` — the column is the character position inside
+  the value, not a CSV column. The other records import and the run ends
+  `PARTIAL`. When the key is inside the broken column, the error row has no
+  `naturalKey`: find the record in the source by its broken value. Fix the
+  value in the source and load it as new input. A blank value or `null`
+  adds no fields — so a record whose key is inside the column then fails
+  `NO_KEY`. A **deletion row** (delete marker or tombstone) whose JSON
+  cannot be read is refused the same way and **deletes nothing**.
+- **Draft versus published.** `jsonColumns` in `get-import-job` is the
+  **draft's** choice. A real run reads the columns of the **published**
+  mapping set, so a column chosen but not yet published is still one text
+  field there. A dry run with `dry_run_mappings: draft` reads the draft's
+  columns and shows what publishing would change.
+- **Not for source-side settings.** The delta field, a PATCH child's
+  linking field, a Celonis key field, and an HTTP stream's cursor field
+  cannot name a field inside a JSON column (saving it is refused with
+  `400`): the source never sees inside the column.
+- **Publishing refuses to drop a column still in use.** While the key, the
+  discriminator, a linking field, delete detection, a child's parent key, or
+  a fan-out path or its element key reads a field inside a column, a draft that stops reading that column as JSON
+  cannot be published.
+- Choosing the columns is configuration (`import_manage`): `list-source-fields`
+  marks a column whose sampled values hold JSON `holdsJson` and, with
+  `json_columns`, lists the fields inside without saving anything;
+  `set-stream-mappings` (or `generate-stream-mappings`, only when it
+  generates a set) saves `json_columns` with the draft (omitted: unchanged;
+  `[]`: cleared); `publish-stream-mappings` makes it count.
+  `preview-stream-mappings` reads no column as JSON, so give it the
+  expanded fields. Leave these to the job owner unless you were asked to
+  change the mappings.
 
 ## Scheduling
 
